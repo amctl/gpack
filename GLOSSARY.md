@@ -25,3 +25,8 @@ _Avoid_: bundling
 Finding and reading an asset from an archive by its asset path without
 extracting the full archive.
 _Avoid_: mounting (unless a filesystem mount is explicitly designed)
+
+**Verification**:
+Validating archive metadata and decoding every asset to check framing and
+checksums without extracting or retaining full asset payloads.
+_Avoid_: validation (when referring specifically to full-archive payload checking)

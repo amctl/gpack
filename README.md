@@ -86,10 +86,10 @@ fn main() {
 
     // Open read-only and read a complete asset by canonical path
     var archive = reader::Archive { .. };
-    assert(reader::open("assets.gpk", archive));
+    assert(reader::open("assets.gpk", archive, err));
 
     var data: u8[>..] = [];
-    assert(reader::read(archive, "textures/player.png", data));
+    assert(reader::read(archive, "textures/player.png", data, err));
 
     reader::close(archive);
 }

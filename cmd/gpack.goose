@@ -274,10 +274,11 @@ fn cmd_list(arguments: u8[:][:]) -> i32 {
 
     var archive = reader::Archive { .. };
     var error: u8[>..] = [];
-    if !reader::open_detailed(pos[0], archive, reader::DEFAULT_MAX_ASSET_SIZE, error) {
+    if !reader::open(pos[0], archive, error) {
         return emit_cmd_err(as_json, error, "cannot read or validate archive");
     }
 
+    let entry_total = reader::count(archive);
     if as_json {
         let meta = reader::info(archive);
         var out: u8[>..] = [];
@@ -291,14 +292,14 @@ fn cmd_list(arguments: u8[:][:]) -> i32 {
         json::format_key(out, "uncompressed_bytes"); format(out, meta.uncompressed_bytes); out.push(',');
         json::format_key(out, "stored_bytes"); format(out, meta.stored_bytes); out.push(',');
         json::format_key(out, "entries"); out.push('[');
-        for i in archive.entries.len {
+        for i in entry_total {
             if i > 0 { out.push(','); }
-            let entry = archive.entries[i];
+            let entry, _ = reader::entry_at(archive, i);
             let codec_name = if entry.codec == format::ZSTD { "zstd" } else { "raw" };
             var crc_hex: u8[>..] = [];
             format_uint(crc_hex, entry.content_crc32, 16, 8, '0');
             out.push('{');
-            json::format_key(out, "path"); json::format_string(out, reader::path_at(archive, i)); out.push(',');
+            json::format_key(out, "path"); json::format_string(out, entry.path); out.push(',');
             json::format_key(out, "codec"); json::format_string(out, codec_name); out.push(',');
             json::format_key(out, "stored_size"); format(out, entry.stored_size); out.push(',');
             json::format_key(out, "uncompressed_size"); format(out, entry.uncompressed_size); out.push(',');
@@ -311,8 +312,8 @@ fn cmd_list(arguments: u8[:][:]) -> i32 {
         var line: u8[>..] = [];
         write_stdout("CODEC        STORED          SIZE   RATIO  CRC32       PATH\n");
         var num: u8[>..] = [];
-        for i in archive.entries.len {
-            let entry = archive.entries[i];
+        for i in entry_total {
+            let entry, _ = reader::entry_at(archive, i);
             let codec_name = if entry.codec == format::ZSTD { "zstd" } else { "raw" };
             line.clear();
             append_pad_right(line, codec_name, 6);
@@ -323,7 +324,7 @@ fn cmd_list(arguments: u8[:][:]) -> i32 {
             num.clear(); append_ratio(num, entry.stored_size, entry.uncompressed_size);
             append_pad_left(line, num, 7); line.append("  ");
             append_hex_u32(line, entry.content_crc32); line.append("  ");
-            line.append(reader::path_at(archive, i));
+            line.append(entry.path);
             line.push('\n');
             write_stdout(line);
         }
@@ -336,9 +337,9 @@ fn cmd_list(arguments: u8[:][:]) -> i32 {
         write_stdout(line);
     } else {
         var line: u8[>..] = [];
-        for i in archive.entries.len {
-            let entry = archive.entries[i];
-            format(line, reader::path_at(archive, i), " ", entry.stored_size, " ", entry.uncompressed_size, "\n");
+        for i in entry_total {
+            let entry, _ = reader::entry_at(archive, i);
+            format(line, entry.path, " ", entry.stored_size, " ", entry.uncompressed_size, "\n");
             write_stdout(line);
             line.clear();
         }
@@ -365,7 +366,7 @@ fn cmd_info(arguments: u8[:][:]) -> i32 {
 
     var archive = reader::Archive { .. };
     var error: u8[>..] = [];
-    if !reader::open_detailed(pos[0], archive, reader::DEFAULT_MAX_ASSET_SIZE, error) {
+    if !reader::open(pos[0], archive, error) {
         return emit_cmd_err(as_json, error, "cannot read or validate archive");
     }
     let meta = reader::info(archive);
@@ -454,7 +455,7 @@ fn cmd_verify(arguments: u8[:][:]) -> i32 {
     var total_bytes:    u64     = 0;
     var failed_path:    u8[>..] = [];
     var error:          u8[>..] = [];
-    let ok = reader::verify_detailed(pos[0], jobs, max_size, verified_count, total_bytes, failed_path, error);
+    let ok = reader::verify(pos[0], verified_count, total_bytes, failed_path, error, jobs, max_size);
     if !ok {
         if as_json {
             var out: u8[>..] = [];
@@ -534,11 +535,11 @@ fn cmd_read(arguments: u8[:][:]) -> i32 {
 
     var archive = reader::Archive { .. };
     var error: u8[>..] = [];
-    if !reader::open_detailed(pos[0], archive, max_size, error) {
+    if !reader::open(pos[0], archive, error) {
         return emit_cmd_err(false, error, "cannot read or validate archive");
     }
     var bytes: u8[>..] = [];
-    if !reader::read_detailed(archive, pos[1], bytes, error) {
+    if !reader::read(archive, pos[1], bytes, error, max_size) {
         reader::close(archive);
         return emit_cmd_err(false, error, str("cannot read asset: ", pos[1]));
     }

@@ -74,7 +74,7 @@ worker boundary, callers resolve a path into a flat `ReadRequest` and dispatch
 up to four `reader::read_worker` tasks; each result carries its ticket and
 verified bytes. The archive must remain open until those workers finish.
 
-`list` prints validated index metadata. `verify` routes each record through streaming validation (`verify_request`) across a sliding worker window, checking raw/Zstandard framing and IEEE CRC32 with bounded per-worker scratch buffers instead of materializing full assets in memory.
+`list` prints validated index metadata via `reader::count` and `reader::entry_at`. `verify` routes each record through streaming verification (`verify_request`) across a bounded sliding window over a fixed `N`-worker pool, checking raw/Zstandard framing and IEEE CRC32 with reused 1 MiB per-worker scratch buffers instead of materializing full assets in memory or spawning one thread per entry.
 
 Compressed frames up to 1 MiB use a bounded one-shot native decode after the
 reader confirms the exact frame extent. Larger frames retain streaming decode,

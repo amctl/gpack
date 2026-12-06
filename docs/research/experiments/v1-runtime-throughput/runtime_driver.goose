@@ -14,8 +14,9 @@ thread_fn worker() {
         let job = qget<Job>();
         if job.stop { return; }
         let started = clock_ns();
-        var bytes: u8[>..] = [];
-        let ok = reader::read_request(job.request, bytes);
+        var bytes:    u8[>..] = [];
+        var read_err: u8[>..] = [];
+        let ok = reader::read_request(job.request, bytes, read_err);
         let elapsed = clock_ns() - started;
         let result = Result { job.request.size, elapsed as u64, ok };
         while !qput(result) { sleep_ms(1); }
@@ -31,8 +32,9 @@ fn main() {
     var manifest:      u8[>..] = [];
     guard read_file(manifest_path, manifest) else { fail("cannot read manifest"); }
     var archive = reader::Archive { .. };
+    var open_err: u8[>..] = [];
     let parse_started = clock_ns();
-    guard reader::open(archive_path, archive) else { fail("invalid v1 archive"); }
+    guard reader::open(archive_path, archive, open_err) else { fail("invalid v1 archive"); }
     let parse_ns = clock_ns() - parse_started;
     if arg_count() == 4 {
         reader::close(archive);
@@ -47,7 +49,8 @@ fn main() {
             guard fields.len == 2 else { fail("invalid manifest row"); }
             let parsed, valid = parse_int(fields[1]);
             guard valid && parsed >= 0 && parsed <= 0xffffffff else { fail("invalid CRC32"); }
-            let request, found = reader::request(archive, fields[0]);
+            var req_err: u8[>..] = [];
+            let request, found = reader::request(archive, fields[0], req_err);
             guard found else { fail("source path missing or above reader size cap"); }
             guard request.content_crc32 == parsed as! u32 else { fail("archive CRC differs from source CRC"); }
             let job: Job[1] = [Job { false, request }];

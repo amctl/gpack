@@ -27,13 +27,14 @@ fn has_gpack_temporary(directory: const u8[:]) -> bool {
     return false;
 }
 
-fn write_frame_variant(source_path: const u8[:], output_path: const u8[:], concatenate: bool) -> bool {
+fn write_frame_variant(source_path: const u8[:], entry_name: const u8[:], output_path: const u8[:], concatenate: bool) -> bool {
     var archive = reader::Archive { .. };
-    if !reader::open(source_path, archive) { return false; }
-    let index = reader::find(archive, "only");
+    var open_err: u8[>..] = [];
+    if !reader::open(source_path, archive, open_err) { return false; }
+    let index = reader::find(archive, entry_name);
     if index < 0 { reader::close(archive); return false; }
-    let entry = archive.entries[index];
-    if entry.codec != format::ZSTD { reader::close(archive); return false; }
+    let entry, entry_ok = reader::entry_at(archive, index);
+    if !entry_ok || entry.codec != format::ZSTD { reader::close(archive); return false; }
     var frame: u8[>..] = [];
     frame.resize(entry.stored_size as i64, 0);
     if gpack::native_file_read_at(archive.handle, entry.payload_offset, frame) != frame.len {
@@ -43,7 +44,7 @@ fn write_frame_variant(source_path: const u8[:], output_path: const u8[:], conca
     if concatenate { payload.append(frame); }
     else { payload.push(0); }
     let bad_entry: format::Entry[1] = [format::Entry {
-        "only", format::ZSTD, entry.uncompressed_size, 64, payload.len as u64, entry.content_crc32,
+        entry_name, format::ZSTD, entry.uncompressed_size, 64, payload.len as u64, entry.content_crc32,
     }];
     let index_bytes, index_ok = format::encode_index(bad_entry);
     if !index_ok { reader::close(archive); return false; }
@@ -161,47 +162,59 @@ fn main() {
     assert(pack::pack_directory("tests/fixtures/v1-golden-input", golden_path));
     var golden_bytes: u8[>..] = [];
     assert(read_file(golden_path, golden_bytes));
+    var verified_count: u64     = 0;
+    var verified_bytes: u64     = 0;
+    var failed_path:    u8[>..] = [];
+    var verify_err:     u8[>..] = [];
     assert_archive_golden("tests/fixtures/v1-golden-archive.hex", golden_bytes);
-    assert(reader::verify(golden_path));
+    assert(reader::verify(golden_path, verified_count, verified_bytes, failed_path, verify_err));
 
+    var open_err: u8[>..] = [];
+    var read_err: u8[>..] = [];
     let identity_path = "build/pack-read-case-unicode.gpk";
     assert(write_case_unicode_archive(identity_path));
     var identity_archive = reader::Archive { .. };
-    assert(reader::open(identity_path, identity_archive));
+    assert(reader::open(identity_path, identity_archive, open_err) && open_err.len == 0);
     var identity_bytes: u8[>..] = [];
-    assert(reader::read(identity_archive, "Case.txt", identity_bytes) && identity_bytes == "uppercase path");
-    assert(reader::read(identity_archive, "case.txt", identity_bytes) && identity_bytes == "lowercase path");
-    assert(reader::read(identity_archive, "雪/猫.txt", identity_bytes) && identity_bytes == "UTF-8 path");
-    assert(!reader::read(identity_archive, "CASE.txt", identity_bytes));
+    assert(reader::read(identity_archive, "Case.txt", identity_bytes, read_err) && identity_bytes == "uppercase path");
+    assert(reader::read(identity_archive, "case.txt", identity_bytes, read_err) && identity_bytes == "lowercase path");
+    assert(reader::read(identity_archive, "雪/猫.txt", identity_bytes, read_err) && identity_bytes == "UTF-8 path");
+    assert(!reader::read(identity_archive, "CASE.txt", identity_bytes, read_err) && read_err.len > 0);
     reader::close(identity_archive);
 
     var archive = reader::Archive { .. };
-    assert(reader::open(archive_path, archive));
+    assert(reader::open(archive_path, archive, open_err));
+    var already_open_err: u8[>..] = [];
+    assert(!reader::open(archive_path, archive, already_open_err) && already_open_err.len > 0);
     var bytes: u8[>..] = [];
-    assert(reader::read(archive, "empty", bytes) && bytes.len == 0);
-    assert(reader::read(archive, "nested/small", bytes) && bytes == "hello gpack");
-    assert(reader::read(archive, "boundary", bytes) && bytes == boundary);
-    assert(reader::read(archive, "incompressible", bytes) && bytes == noise);
-    assert(reader::read(archive, "raw_large", bytes) && bytes == raw_large);
-    assert(reader::read(archive, "stream_zstd", bytes) && bytes == stream_data);
+    assert(reader::read(archive, "empty", bytes, read_err) && bytes.len == 0);
+    assert(reader::read(archive, "nested/small", bytes, read_err) && bytes == "hello gpack" && read_err.len == 0);
+    assert(reader::read(archive, "boundary", bytes, read_err) && bytes == boundary);
+    assert(reader::read(archive, "incompressible", bytes, read_err) && bytes == noise);
+    assert(reader::read(archive, "raw_large", bytes, read_err) && bytes == raw_large);
+    assert(reader::read(archive, "stream_zstd", bytes, read_err) && bytes == stream_data);
     let compressed_index = reader::find(archive, "boundary");
     let raw_index = reader::find(archive, "incompressible");
     let raw_large_index = reader::find(archive, "raw_large");
     let stream_index = reader::find(archive, "stream_zstd");
-    assert(archive.entries[compressed_index].codec == format::ZSTD);
-    assert(archive.entries[raw_index].codec == format::RAW);
-    assert(archive.entries[raw_large_index].codec == format::RAW);
-    assert(archive.entries[stream_index].codec == format::ZSTD);
-    assert(archive.entries[stream_index].stored_size > reader::SMALL_FRAME_ONE_SHOT_MAX);
-    assert(!reader::read(archive, "missing", bytes));
-    var read_err: u8[>..] = [];
-    assert(reader::read_detailed(archive, "nested/small", bytes, read_err) && read_err.len == 0 && bytes == "hello gpack");
-    assert(!reader::read_detailed(archive, "../bad", bytes, read_err) && read_err.len > 0);
-    assert(!reader::read_detailed(archive, "missing", bytes, read_err) && read_err.len > 0);
-    let r0, ok0 = reader::request(archive, "parallel-0", 0);
-    let r1, ok1 = reader::request(archive, "parallel-1", 1);
-    let r2, ok2 = reader::request(archive, "parallel-2", 2);
-    let r3, ok3 = reader::request(archive, "parallel-3", 3);
+    let compressed_meta, compressed_meta_ok = reader::entry_at(archive, compressed_index);
+    let raw_meta, raw_meta_ok = reader::entry_at(archive, raw_index);
+    let raw_large_meta, raw_large_meta_ok = reader::entry_at(archive, raw_large_index);
+    let stream_meta, stream_meta_ok = reader::entry_at(archive, stream_index);
+    assert(compressed_meta_ok && compressed_meta.path == "boundary" && compressed_meta.codec == format::ZSTD);
+    assert(raw_meta_ok && raw_meta.codec == format::RAW);
+    assert(raw_large_meta_ok && raw_large_meta.codec == format::RAW);
+    assert(stream_meta_ok && stream_meta.codec == format::ZSTD);
+    assert(stream_meta.stored_size > reader::SMALL_FRAME_ONE_SHOT_MAX);
+    assert(!reader::read(archive, "../bad", bytes, read_err) && read_err.len > 0);
+    assert(!reader::read(archive, "missing", bytes, read_err) && read_err.len > 0);
+    assert(!reader::read(archive, "nested/small", bytes, read_err, 4) && read_err.len > 0);
+    let _, cap_ok = reader::request(archive, "nested/small", read_err, 0, 4);
+    assert(!cap_ok && read_err.len > 0);
+    let r0, ok0 = reader::request(archive, "parallel-0", read_err, 0);
+    let r1, ok1 = reader::request(archive, "parallel-1", read_err, 1);
+    let r2, ok2 = reader::request(archive, "parallel-2", read_err, 2);
+    let r3, ok3 = reader::request(archive, "parallel-3", read_err, 3);
     assert(ok0 && ok1 && ok2 && ok3);
     qlimit<reader::ReadResult>(4);
     let h0 = thread_spawn(reader::read_worker, r0);
@@ -210,7 +223,7 @@ fn main() {
     let h3 = thread_spawn(reader::read_worker, r3);
     for _ in 4 {
         let result = qget<reader::ReadResult>();
-        assert(result.ok);
+        assert(result.ok && result.error.len == 0);
         if result.ticket == 0 { assert(result.bytes == data0); }
         else if result.ticket == 1 { assert(result.bytes == data1); }
         else if result.ticket == 2 { assert(result.bytes == data2); }
@@ -218,54 +231,94 @@ fn main() {
         else { assert(false); }
     }
     thread_wait(h0); thread_wait(h1); thread_wait(h2); thread_wait(h3);
-    assert(reader::verify(archive_path));
+    assert(reader::verify(archive_path, verified_count, verified_bytes, failed_path, verify_err));
     reader::close(archive);
-    assert(reader::open(archive_path, archive));
+    assert(reader::open(archive_path, archive, open_err));
+
+    // Reject files smaller than minimum v1 size (68 bytes) or with truncated index.
+    let short_path = "build/pack-read-short.gpk";
+    var short_bytes: u8[>..] = [];
+    short_bytes.resize(67, 0);
+    assert(write_file(short_path, short_bytes));
+    var bad_open_archive = reader::Archive { .. };
+    assert(!reader::open(short_path, bad_open_archive, open_err) && open_err.len > 0);
+    let trunc_index_path = "build/pack-read-trunc-index.gpk";
+    assert(write_file(trunc_index_path, archive_bytes[..archive_bytes.len - 1]));
+    assert(!reader::open(trunc_index_path, bad_open_archive, open_err) && open_err.len > 0);
 
     // Metadata opens successfully after payload corruption; read and verify
     // must catch both compressed-frame and raw-content corruption.
     var compressed_damage = copy(archive_bytes);
-    let compressed_entry = archive.entries[compressed_index];
+    let compressed_entry, compressed_entry_ok = reader::entry_at(archive, compressed_index);
+    assert(compressed_entry_ok);
     compressed_damage[compressed_entry.payload_offset + compressed_entry.stored_size - 1] =
         compressed_damage[compressed_entry.payload_offset + compressed_entry.stored_size - 1] ^ 0x80;
     let compressed_damage_path = "build/pack-read-compressed-damage.gpk";
     assert(write_file(compressed_damage_path, compressed_damage));
     var damaged_archive = reader::Archive { .. };
-    assert(reader::open(compressed_damage_path, damaged_archive));
-    assert(!reader::read(damaged_archive, "boundary", bytes));
+    assert(reader::open(compressed_damage_path, damaged_archive, open_err));
+    var zstd_err: u8[>..] = [];
+    assert(!reader::read(damaged_archive, "boundary", bytes, zstd_err) && zstd_err.len > 0);
+    let bad_req, bad_req_ok = reader::request(damaged_archive, "boundary", read_err, 99);
+    assert(bad_req_ok);
+    let bad_worker = thread_spawn(reader::read_worker, bad_req);
+    let bad_worker_res = qget<reader::ReadResult>();
+    assert(bad_worker_res.ticket == 99 && !bad_worker_res.ok && bad_worker_res.error.len > 0);
+    thread_wait(bad_worker);
     reader::close(damaged_archive);
-    assert(reader::list(compressed_damage_path));
-    assert(!reader::verify(compressed_damage_path));
+    assert(!reader::verify(compressed_damage_path, verified_count, verified_bytes, failed_path, verify_err));
 
     var raw_damage = copy(archive_bytes);
-    let raw_entry = archive.entries[raw_index];
+    let raw_entry, raw_entry_ok = reader::entry_at(archive, raw_index);
+    assert(raw_entry_ok);
     raw_damage[raw_entry.payload_offset + raw_entry.stored_size / 2] =
         raw_damage[raw_entry.payload_offset + raw_entry.stored_size / 2] ^ 0x01;
     let raw_damage_path = "build/pack-read-raw-damage.gpk";
     assert(write_file(raw_damage_path, raw_damage));
-    assert(reader::open(raw_damage_path, damaged_archive));
-    assert(!reader::read(damaged_archive, "incompressible", bytes));
+    assert(reader::open(raw_damage_path, damaged_archive, open_err));
+    var crc_err: u8[>..] = [];
+    assert(!reader::read(damaged_archive, "incompressible", bytes, crc_err) && crc_err.len > 0);
+    assert(crc_err != zstd_err);
     reader::close(damaged_archive);
-    assert(!reader::verify(raw_damage_path));
+    assert(!reader::verify(raw_damage_path, verified_count, verified_bytes, failed_path, verify_err));
+    assert(failed_path == "incompressible" && verify_err.len > 0);
+
+    // Multi-failure batch stops early and picks the lowest-index failing asset in the active window.
+    var multi_damage = copy(archive_bytes);
+    let p1_index = reader::find(archive, "parallel-1");
+    let p3_index = reader::find(archive, "parallel-3");
+    let p1_entry, p1_ok = reader::entry_at(archive, p1_index);
+    let p3_entry, p3_ok = reader::entry_at(archive, p3_index);
+    assert(p1_ok && p3_ok);
+    multi_damage[p1_entry.payload_offset] = multi_damage[p1_entry.payload_offset] ^ 0x01;
+    multi_damage[p3_entry.payload_offset] = multi_damage[p3_entry.payload_offset] ^ 0x01;
+    let multi_damage_path = "build/pack-read-multi-damage.gpk";
+    assert(write_file(multi_damage_path, multi_damage));
+    assert(!reader::verify(multi_damage_path, verified_count, verified_bytes, failed_path, verify_err, 4));
+    assert(failed_path == "parallel-1" && verify_err.len > 0);
     reader::close(archive);
 
-    var limited = reader::Archive { .. };
-    assert(reader::open(archive_path, limited, 4));
-    assert(!reader::read(limited, "nested/small", bytes));
-    assert(!reader::read_detailed(limited, "nested/small", bytes, read_err) && read_err.len > 0);
-    reader::close(limited);
-
-    // The decoder accepts exactly one complete frame per compressed asset.
+    // The decoder accepts exactly one complete frame per compressed asset (both one-shot and streaming).
     assert(make_dir("build/pack-read-frame-input"));
     var frame_data: u8[>..] = [];
     for i in 262144 { frame_data.push((i % 197) as u8); }
     assert(write_file("build/pack-read-frame-input/only", frame_data));
     let frame_archive = "build/pack-read-frame.gpk";
     assert(pack::pack_directory("build/pack-read-frame-input", frame_archive));
-    assert(write_frame_variant(frame_archive, "build/pack-read-trailing.gpk", false));
-    assert(write_frame_variant(frame_archive, "build/pack-read-concatenated.gpk", true));
-    assert(!reader::verify("build/pack-read-trailing.gpk"));
-    assert(!reader::verify("build/pack-read-concatenated.gpk"));
+    assert(write_frame_variant(frame_archive, "only", "build/pack-read-trailing.gpk", false));
+    assert(write_frame_variant(frame_archive, "only", "build/pack-read-concatenated.gpk", true));
+    assert(!reader::verify("build/pack-read-trailing.gpk", verified_count, verified_bytes, failed_path, verify_err));
+    assert(!reader::verify("build/pack-read-concatenated.gpk", verified_count, verified_bytes, failed_path, verify_err));
+
+    assert(write_frame_variant(archive_path, "stream_zstd", "build/pack-read-stream-trailing.gpk", false));
+    assert(write_frame_variant(archive_path, "stream_zstd", "build/pack-read-stream-concatenated.gpk", true));
+    var stream_bad = reader::Archive { .. };
+    assert(reader::open("build/pack-read-stream-trailing.gpk", stream_bad, open_err));
+    assert(!reader::read(stream_bad, "stream_zstd", bytes, read_err) && read_err.len > 0);
+    reader::close(stream_bad);
+    assert(reader::open("build/pack-read-stream-concatenated.gpk", stream_bad, open_err));
+    assert(!reader::read(stream_bad, "stream_zstd", bytes, read_err) && read_err.len > 0);
+    reader::close(stream_bad);
 
     var changing: u8[>..] = [];
     for i in 16777216 { changing.push((i % 239) as u8); }
@@ -289,15 +342,14 @@ fn main() {
     let empty_archive_path = "build/pack-read-empty.gpk";
     assert(pack::pack_directory("build/pack-read-empty-input/", empty_archive_path));
     var empty_archive = reader::Archive { .. };
-    assert(reader::open(empty_archive_path, empty_archive));
-    assert(empty_archive.entries.len == 0);
+    assert(reader::open(empty_archive_path, empty_archive, open_err));
     assert(reader::count(empty_archive) == 0);
-    assert(!reader::contains(empty_archive, "missing"));
+    assert(reader::find(empty_archive, "missing") < 0);
     let _, missing_entry_ok = reader::entry_at(empty_archive, 0);
     assert(!missing_entry_ok);
     reader::close(empty_archive);
-    assert(reader::list(empty_archive_path));
-    assert(reader::verify(empty_archive_path));
+    assert(reader::verify(empty_archive_path, verified_count, verified_bytes, failed_path, verify_err));
+    assert(verified_count == 0 && verified_bytes == 0);
 
     assert(gpack::zstd_version() == 10507);
     assert(gpack::FORMAT_MAJOR == 1 && gpack::FORMAT_MINOR == 0);
@@ -310,22 +362,35 @@ fn main() {
     assert(summary.empty_count == 1 && summary.zstd_count >= 2 && summary.raw_count >= 2);
 
     var detailed_archive = reader::Archive { .. };
-    var open_err: u8[>..] = [];
-    assert(reader::open_detailed(detailed_path, detailed_archive, reader::DEFAULT_MAX_ASSET_SIZE, open_err));
+    assert(reader::open(detailed_path, detailed_archive, open_err));
     assert(reader::count(detailed_archive) == 10);
-    assert(reader::contains(detailed_archive, "nested/small"));
+    assert(reader::find(detailed_archive, "nested/small") >= 0);
     let first_entry, first_ok = reader::entry_at(detailed_archive, 0);
-    assert(first_ok && first_entry.uncompressed_size > 0);
+    assert(first_ok && first_entry.path.len > 0 && first_entry.uncompressed_size > 0);
     let archive_info = reader::info(detailed_archive);
     assert(archive_info.entry_count == 10 && archive_info.file_size == summary.archive_bytes);
     reader::close(detailed_archive);
 
-    var verified_count: u64     = 0;
-    var verified_bytes: u64     = 0;
-    var failed_path:    u8[>..] = [];
-    var verify_err:     u8[>..] = [];
-    assert(reader::verify_detailed(detailed_path, 4, reader::DEFAULT_MAX_ASSET_SIZE, verified_count, verified_bytes, failed_path, verify_err));
+    assert(!reader::verify(detailed_path, verified_count, verified_bytes, failed_path, verify_err, 0) && verify_err.len > 0);
+    assert(!reader::verify(detailed_path, verified_count, verified_bytes, failed_path, verify_err, 17) && verify_err.len > 0);
+    assert(reader::verify(detailed_path, verified_count, verified_bytes, failed_path, verify_err, 1));
     assert(verified_count == 10 && verified_bytes == summary.uncompressed_bytes);
-    assert(!reader::verify_detailed(compressed_damage_path, 4, reader::DEFAULT_MAX_ASSET_SIZE, verified_count, verified_bytes, failed_path, verify_err));
-    assert(failed_path == "boundary");
+    assert(reader::verify(detailed_path, verified_count, verified_bytes, failed_path, verify_err));
+    assert(verified_count == 10 && verified_bytes == summary.uncompressed_bytes);
+    assert(!reader::verify(detailed_path, verified_count, verified_bytes, failed_path, verify_err, 4, 4));
+    assert(failed_path.len > 0 && verify_err.len > 0);
+    assert(!reader::verify(compressed_damage_path, verified_count, verified_bytes, failed_path, verify_err));
+    assert(failed_path == "boundary" && verify_err.len > 0);
+    assert(!reader::verify(compressed_damage_path, verified_count, verified_bytes, failed_path, verify_err, 1));
+    assert(failed_path == "boundary" && verify_err.len > 0);
+
+    // Fixed worker pool handles many entries without spawning one thread per entry.
+    assert(make_dir("build/pack-read-pool-input"));
+    for i in 100 {
+        assert(write_file(str("build/pack-read-pool-input/item-", i), str("pool-payload-", i)));
+    }
+    let pool_path = "build/pack-read-pool.gpk";
+    assert(pack::pack_directory("build/pack-read-pool-input", pool_path));
+    assert(reader::verify(pool_path, verified_count, verified_bytes, failed_path, verify_err));
+    assert(verified_count == 100 && verify_err.len == 0);
 }

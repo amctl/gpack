@@ -105,16 +105,6 @@ struct PackSummary {
 ### Types
 
 ```goose
-struct RuntimeEntry {
-    path_start:        i64,
-    path_len:          i64,
-    codec:             u8,
-    uncompressed_size: u64,
-    payload_offset:    u64,
-    stored_size:       u64,
-    content_crc32:     u32,
-}
-
 struct ArchiveInfo {
     format_major:       u16,
     format_minor:       u16,
@@ -144,6 +134,7 @@ struct ReadResult {
     ticket: u64,
     ok:     bool,
     bytes:  u8[],
+    error:  u8[],
 }
 
 root struct Archive { ... }
@@ -151,46 +142,37 @@ root struct Archive { ... }
 
 ### Lifecycle & Lookup
 
-- `fn open(path: const u8[:], archive: Archive&, max_asset_size: u64 = DEFAULT_MAX_ASSET_SIZE) -> bool`
-  Opens `path` read-only, validates the header and complete index, and stores the validated entry table in `archive`. `max_asset_size` caps per-asset read allocations.
-- `fn open_detailed(path: const u8[:], archive: Archive&, max_asset_size: u64, error: u8[>..]&) -> bool`
-  Like `open`, populating `error` on failure.
+- `fn open(path: const u8[:], archive: Archive&, error: u8[>..]&) -> bool`
+  Opens `path` read-only, validates the header and complete index, and stores the validated entry table in `archive`, populating `error` on failure.
 - `fn close(archive: Archive&)`
   Closes the underlying native handle and clears metadata. Keep `archive` open until all spawned `read_worker` threads complete.
 - `fn count(archive: Archive&) -> i64` — returns the number of entries in `archive`.
 - `fn find(archive: Archive&, path: const u8[:]) -> i64` — binary-searches canonical `path`; returns entry index or `-1`.
-- `fn contains(archive: Archive&, path: const u8[:]) -> bool` — returns whether canonical `path` exists in `archive`.
-- `fn path_at(archive: Archive&, index: i64) -> const u8[:]` — returns the canonical path slice at `index` (empty slice if out of range).
-- `fn entry_at(archive: Archive&, index: i64) -> RuntimeEntry, bool` — returns entry metadata at `index`.
+- `fn entry_at(archive: Archive&, index: i64) -> format::Entry, bool` — returns entry metadata and canonical `path` slice at `index`.
 - `fn info(archive: Archive&) -> ArchiveInfo` — aggregates archive header and codec/byte totals.
 
 ### Reading & Verification
 
-- `fn read(archive: Archive&, path: const u8[:], out: u8[>..]&) -> bool`
-  Synchronously reads, decodes (strictly one Zstandard frame or raw), and CRC32-verifies the complete asset into `out`.
-- `fn read_detailed(archive: Archive&, path: const u8[:], out: u8[>..]&, error: u8[>..]&) -> bool`
-  Like `read`, populating an actionable diagnostic message in `error` on failure.
-- `fn request(archive: Archive&, path: const u8[:], ticket: u64 = 0) -> ReadRequest, bool`
-  Resolves `path` and enforces `max_asset_size` into a flat `ReadRequest` safe to pass across Goose worker queues.
-- `fn read_request(request: ReadRequest, out: u8[>..]&) -> bool`
-  Executes a `ReadRequest` using positional I/O (`pread` on POSIX, overlapped `ReadFile` on Windows) without mutating shared archive state.
+- `fn read(archive: Archive&, path: const u8[:], out: u8[>..]&, error: u8[>..]&, max_asset_size: u64 = DEFAULT_MAX_ASSET_SIZE) -> bool`
+  Synchronously reads, decodes (strictly one Zstandard frame or raw), and CRC32-verifies the complete asset into `out`, enforcing `max_asset_size` and populating `error` on failure.
+- `fn request(archive: Archive&, path: const u8[:], error: u8[>..]&, ticket: u64 = 0, max_asset_size: u64 = DEFAULT_MAX_ASSET_SIZE) -> ReadRequest, bool`
+  Resolves `path` and enforces `max_asset_size` into a flat `ReadRequest` safe to pass across Goose worker queues, populating `error` on failure.
+- `fn read_request(request: ReadRequest, out: u8[>..]&, error: u8[>..]&) -> bool`
+  Executes a `ReadRequest` using positional I/O (`pread` on POSIX, overlapped `ReadFile` on Windows) without mutating shared archive state, populating `error` on I/O, frame, or CRC32 failure.
 - `thread_fn read_worker(request: ReadRequest)`
-  Worker entrypoint that runs `read_request` and sends `ReadResult` back via `qput`.
-- `fn list(path: const u8[:]) -> bool`
-  Opens `path`, validates header and index, and writes `<path> <stored_size> <uncompressed_size>` lines to `stdout`.
-- `fn verify(path: const u8[:], max_asset_size: u64 = DEFAULT_MAX_ASSET_SIZE) -> bool`
-  Validates header/index and verifies every asset using up to 4 concurrent `read_worker` threads.
-- `fn verify_detailed(path: const u8[:], workers: i64, max_asset_size: u64, verified_count: u64&, total_bytes: u64&, failed_path: u8[>..]&, error: u8[>..]&) -> bool`
-  Concurrent verification (`1..16` workers) returning verified counts and the failing `failed_path` / `error` on failure.
+  Worker entrypoint that runs `read_request` and sends `ReadResult` (including `error` on failure) back via `qput`.
+- `fn verify(path: const u8[:], verified_count: u64&, total_bytes: u64&, failed_path: u8[>..]&, error: u8[>..]&, workers: i64 = 4, max_asset_size: u64 = DEFAULT_MAX_ASSET_SIZE) -> bool`
+  Validates header/index and verifies every asset using a bounded fixed pool of `1..16` concurrent workers (default `4`, `32 MiB` per-asset limit), returning verified counts and the failing `failed_path` / `error` on failure.
 
 ### Concurrent Reads Example
 
 ```goose
 var archive = reader::Archive { .. };
-assert(reader::open("assets.gpk", archive));
+var err: u8[>..] = [];
+assert(reader::open("assets.gpk", archive, err));
 
-let r0, ok0 = reader::request(archive, "a.bin", 0);
-let r1, ok1 = reader::request(archive, "b.bin", 1);
+let r0, ok0 = reader::request(archive, "a.bin", err, 0);
+let r1, ok1 = reader::request(archive, "b.bin", err, 1);
 assert(ok0 && ok1);
 
 qlimit<reader::ReadResult>(4);
@@ -210,4 +192,4 @@ reader::close(archive);
 
 ### Memory Budget
 
-`max_asset_size` (32 MiB default) bounds the uncompressed allocation of a single `read` / `read_request`. With `N` concurrent `read_worker` threads (4 by default), in-flight working memory scales as `O(N * max_asset_size)` plus any decoded asset buffers retained by the caller and the archive index (capped at 64 MiB by format v1). Because Goose defaults to a 2 GiB per-stack virtual reservation (`GS_STACK_RESERVE`), applications calling `read` on assets `>= 2 GiB` must build with `--stack-reserve` (for example `--stack-reserve 16G`, as used by `cmd/gpack`). `verify` and `verify_detailed` stream payloads in bounded ~1 MiB buffers per worker and verify assets up to 8 GiB without full-asset allocation.
+`max_asset_size` (32 MiB default) bounds the uncompressed allocation of a single `read` / `read_request`. With `N` concurrent `read_worker` threads (4 by default), in-flight working memory scales as `O(N * max_asset_size)` plus any decoded asset buffers retained by the caller and the archive index (capped at 64 MiB by format v1). Because Goose defaults to a 2 GiB per-stack virtual reservation (`GS_STACK_RESERVE`), applications calling `read` on assets `>= 2 GiB` must build with `--stack-reserve` (for example `--stack-reserve 16G`, as used by `cmd/gpack`). `verify` streams payloads through a fixed `workers`-thread pool using bounded ~1 MiB scratch buffers per worker and verifies assets up to 8 GiB without full-asset allocation.
